@@ -1,0 +1,19 @@
+[package]
+name = "prelum-shape"
+description = "M7: Unicode shaping. Characters become positioned glyphs through rustybuzz."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prelum-box = { path = "../prelum-box" }
+prelum-font-otf = { path = "../prelum-font-otf" }
+rustybuzz = "0.20"
+
+[dev-dependencies]
+prelum-font = { path = "../prelum-font" }
+
+[lints]
+workspace = true
