@@ -1,19 +1,22 @@
 [package]
 name = "prelum-shape"
 description = "M7: Unicode shaping. Characters become positioned glyphs through rustybuzz."
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/prelum-shape"
+rust-version = "1.80"
 
 [dependencies]
-prelum-box = { path = "../prelum-box" }
-prelum-font-otf = { path = "../prelum-font-otf" }
+prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "4c487d3239d44fda5defc4669be08b6936873c40"  }
+prelum-font-otf = { git = "https://github.com/typographia/prelum-font-otf.git", rev = "c577e94a16473cf90d87d15e9b55201fca331f5e"  }
 rustybuzz = "0.20"
 
 [dev-dependencies]
-prelum-font = { path = "../prelum-font" }
+prelum-font = { git = "https://github.com/typographia/prelum-font.git", rev = "1d41487ef1decd88d54ecfdc7f71154757ed403b"  }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
