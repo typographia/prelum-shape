@@ -26,6 +26,13 @@ fn font() -> Option<OtfFont> {
     Some(OtfFont::parse(&bytes, DESIGN_SIZE).expect("a valid OpenType font"))
 }
 
+fn lmroman_font() -> Option<OtfFont> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/tectonic/tests/assets/lmroman12-regular.otf");
+    let bytes = std::fs::read(path).ok()?;
+    Some(OtfFont::parse(&bytes, DESIGN_SIZE).expect("a valid OpenType font"))
+}
+
 /// One em is 2048 units and the size is 10pt, so one unit is exactly 320
 /// scaled points and every expected value below is exact.
 fn units(value: i32) -> i32 {
@@ -265,6 +272,110 @@ fn a_feature_setting_disables_kerning() {
     assert_eq!(shaped.glyphs.len(), 2);
     assert_eq!(shaped.glyphs[0].advance, units(raw_a));
     assert_eq!(shaped.glyphs[1].advance, units(raw_v));
+}
+
+#[test]
+fn layout_tables_report_scripts_languages_and_features() {
+    use prelum_shape::{feature_tags, language_tags, script_tags};
+
+    let Some(font) = font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    // Expected tags read from LinLibertine_R_G.ttf with fontTools.
+    assert_eq!(
+        script_tags(&font),
+        vec![*b"DFLT", *b"cyrl", *b"grek", *b"hebr", *b"latn", *b"math"]
+    );
+    assert_eq!(
+        language_tags(&font, *b"cyrl"),
+        vec![*b"SRB ", *b"SRB "],
+        "the language list has one entry for each layout table"
+    );
+    let latn_languages = language_tags(&font, *b"latn");
+    assert_eq!(latn_languages.len(), 12);
+    assert_eq!(latn_languages[0], *b"AZE ");
+    assert_eq!(latn_languages[6], *b"AZE ");
+
+    assert_eq!(
+        feature_tags(&font, *b"cyrl", Some(*b"SRB ")),
+        vec![*b"locl", *b"lfbd", *b"rtbd"]
+    );
+    let default = feature_tags(&font, *b"latn", None);
+    assert_eq!(default.len(), 31);
+    assert_eq!(default.first().copied(), Some(*b"aalt"));
+    assert_eq!(default.last().copied(), Some(*b"rtbd"));
+    assert!(default.contains(b"liga"));
+    assert!(default.contains(b"kern"));
+    assert_eq!(
+        feature_tags(&font, *b"latn", Some([0; 4])),
+        default,
+        "a zero language tag selects the default language system"
+    );
+    assert!(feature_tags(&font, *b"latn", Some(*b"ZZZ ")).is_empty());
+    assert!(feature_tags(&font, *b"zzzz", None).is_empty());
+    assert!(language_tags(&font, *b"zzzz").is_empty());
+
+    let Some(font) = lmroman_font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(script_tags(&font), vec![*b"DFLT", *b"cyrl", *b"latn"]);
+    let latn_languages = language_tags(&font, *b"latn");
+    assert_eq!(latn_languages.len(), 14);
+    assert_eq!(latn_languages[0], *b"AZE ");
+    assert_eq!(latn_languages[6], *b"TRK ");
+    assert_eq!(latn_languages[7], *b"AZE ");
+    assert_eq!(latn_languages[13], *b"TRK ");
+
+    let default = feature_tags(&font, *b"latn", None);
+    assert_eq!(
+        default,
+        vec![
+            *b"aalt", *b"dlig", *b"frac", *b"liga", *b"lnum", *b"onum", *b"pnum", *b"tnum",
+            *b"zero", *b"cpsp", *b"kern", *b"size",
+        ]
+    );
+    let mol = feature_tags(&font, *b"latn", Some(*b"MOL "));
+    assert_eq!(mol.len(), 13, "MOL adds the locl feature");
+    assert!(mol.contains(b"locl"));
+    assert_eq!(
+        feature_tags(&font, *b"latn", Some(*b"TRK ")),
+        default,
+        "TRK selects the same features as the default language system"
+    );
+}
+
+#[test]
+fn an_explicit_feature_setting_enables_a_font_feature() {
+    use prelum_shape::{shape_with, FeatureSetting, ShapeOptions};
+
+    let Some(font) = font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let chars: Vec<u32> = "abc".chars().map(u32::from).collect();
+    let plain = shape(&font, &chars);
+    let small_caps = shape_with(
+        &font,
+        &chars,
+        &ShapeOptions {
+            features: vec![FeatureSetting {
+                tag: *b"smcp",
+                value: 1,
+            }],
+            ..ShapeOptions::default()
+        },
+    );
+    assert_eq!(plain.glyphs.len(), small_caps.glyphs.len());
+    let plain_ids: Vec<u16> = plain.glyphs.iter().map(|glyph| glyph.glyph).collect();
+    let small_caps_ids: Vec<u16> = small_caps.glyphs.iter().map(|glyph| glyph.glyph).collect();
+    assert_ne!(small_caps_ids, plain_ids, "smcp substitutes small caps");
+    assert_eq!(
+        shape(&font, &chars).glyphs,
+        plain.glyphs,
+        "the optional feature setting stays in its own cache slot"
+    );
 }
 
 #[test]

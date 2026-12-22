@@ -20,11 +20,14 @@ use std::collections::BTreeMap;
 
 use prelum_box::{Scaled, ShapedGlyph};
 use prelum_font_otf::OtfFont;
-use rustybuzz::ttf_parser::Tag;
+use rustybuzz::ttf_parser::{opentype_layout::LayoutTable, Tag};
 use rustybuzz::{Direction, Face, Feature, Language, Script, ShapePlan, UnicodeBuffer};
 
 /// How many shaped words one font keeps before it stops adding new ones.
 const MAX_SHAPED_WORDS: usize = 1_024;
+
+/// How many shaping plans one font keeps before the oldest is retired.
+const MAX_SHAPE_PLANS: usize = 64;
 
 /// A run's writing direction.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -230,6 +233,9 @@ impl ShapeCache {
             Some(at) => at,
             None => {
                 let plan = ShapePlan::new(&face, direction, script, language.as_ref(), &features);
+                if self.plans.len() >= MAX_SHAPE_PLANS {
+                    self.plans.remove(0);
+                }
                 self.plans.push((key, plan));
                 self.plans.len() - 1
             }
@@ -303,6 +309,113 @@ pub fn shape_with(font: &OtfFont, chars: &[u32], options: &ShapeOptions) -> Shap
     })
 }
 
+/// The OpenType layout script tags a font supports, in the font's table order.
+///
+/// The tags are four-byte OpenType script tags, such as `*b"latn"`.  As in
+/// XeTeX's `\XeTeXOTcountscripts`/`\XeTeXOTscripttag`, the answer is the
+/// longer of the GSUB and GPOS script lists; when they match, the GPOS list is
+/// used.  A font without layout tables has no script tags.
+#[must_use]
+pub fn script_tags(font: &OtfFont) -> Vec<[u8; 4]> {
+    let Some(face) = Face::from_slice(font.program(), 0) else {
+        return Vec::new();
+    };
+    let tables = face.tables();
+    let gsub = tables.gsub.as_ref().map(layout_scripts).unwrap_or_default();
+    let gpos = tables.gpos.as_ref().map(layout_scripts).unwrap_or_default();
+    if gsub.len() > gpos.len() {
+        gsub
+    } else {
+        gpos
+    }
+}
+
+fn layout_scripts(table: &LayoutTable<'_>) -> Vec<[u8; 4]> {
+    table
+        .scripts
+        .into_iter()
+        .map(|script| script.tag.to_bytes())
+        .collect()
+}
+
+/// The OpenType language system tags a script has, GSUB first and then GPOS.
+///
+/// The tags are four-byte OpenType language tags, such as `*b"TRK "`.  The
+/// default language system is implicit and not listed, matching XeTeX's
+/// `\XeTeXOTcountlanguages`/`\XeTeXOTlanguagetag`.  Both layout tables
+/// contribute, so a language defined in both appears once for each table, in
+/// the order XeTeX counts it.
+#[must_use]
+pub fn language_tags(font: &OtfFont, script: [u8; 4]) -> Vec<[u8; 4]> {
+    let Some(face) = Face::from_slice(font.program(), 0) else {
+        return Vec::new();
+    };
+    let tables = face.tables();
+    let tag = Tag::from_bytes(&script);
+    let mut tags = Vec::new();
+    for table in [tables.gsub.as_ref(), tables.gpos.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(record) = table.scripts.find(tag) {
+            tags.extend(
+                record
+                    .languages
+                    .into_iter()
+                    .map(|language| language.tag.to_bytes()),
+            );
+        }
+    }
+    tags
+}
+
+/// The OpenType feature tags a script and language system select, GSUB first
+/// and then GPOS.
+///
+/// `language` is a four-byte language-system tag such as `*b"TRK "`; `None`
+/// or an all-zero tag selects the script's default language system.  A
+/// language the script does not define selects no features from that table,
+/// as in HarfBuzz and XeTeX's `\XeTeXOTcountfeatures`/`\XeTeXOTfeaturetag`.
+/// Tags keep the order the font lists them and can repeat when both layout
+/// tables contribute the feature.
+#[must_use]
+pub fn feature_tags(font: &OtfFont, script: [u8; 4], language: Option<[u8; 4]>) -> Vec<[u8; 4]> {
+    let Some(face) = Face::from_slice(font.program(), 0) else {
+        return Vec::new();
+    };
+    let tables = face.tables();
+    let script_tag = Tag::from_bytes(&script);
+    let language_tag = match language {
+        Some(tag) if tag != [0; 4] => Some(Tag::from_bytes(&tag)),
+        _ => None,
+    };
+    let mut tags = Vec::new();
+    for table in [tables.gsub.as_ref(), tables.gpos.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(record) = table.scripts.find(script_tag) else {
+            continue;
+        };
+        let system = match language_tag {
+            None => record.default_language,
+            Some(tag) => match record.languages.find(tag) {
+                Some(system) => Some(system),
+                None => continue,
+            },
+        };
+        let Some(system) = system else {
+            continue;
+        };
+        for index in system.feature_indices {
+            if let Some(feature) = table.features.get(index) {
+                tags.push(feature.tag.to_bytes());
+            }
+        }
+    }
+    tags
+}
+
 /// The phase-1 mapping, for a font rustybuzz cannot read: one glyph per
 /// character, its advance from `hmtx`, no offsets.
 fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
@@ -332,8 +445,56 @@ fn scale(units: i32, size: Scaled, units_per_em: i32) -> Scaled {
 #[cfg(test)]
 mod tests {
     use prelum_box::ShapedGlyph;
+    use prelum_font::DESIGN_SIZE;
+    use prelum_font_otf::OtfFont;
 
-    use super::{ShapeCache, Shaped, WordSettings, MAX_SHAPED_WORDS};
+    use super::{
+        shape_with, ShapeCache, ShapeOptions, Shaped, WordSettings, MAX_SHAPED_WORDS,
+        MAX_SHAPE_PLANS,
+    };
+
+    #[test]
+    fn the_plan_cache_is_reused_and_bounded() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/tectonic/tests/assets/LinLibertine_R_G.ttf");
+        let Ok(bytes) = std::fs::read(path) else {
+            eprintln!("skipping: refs/ is not checked out");
+            return;
+        };
+        let expected_font = OtfFont::parse(&bytes, DESIGN_SIZE).expect("a valid OpenType font");
+        let default = ShapeOptions::default();
+        let fi = ['f' as u32, 'i' as u32];
+        let expected = shape_with(&expected_font, &fi, &default);
+
+        let font = OtfFont::parse(&bytes, DESIGN_SIZE).expect("a valid OpenType font");
+        font.with_cache(ShapeCache::default, |cache| {
+            cache.shaped(&font, &['a' as u32], &default);
+            assert_eq!(cache.plans.len(), 1);
+            cache.shaped(&font, &['b' as u32], &default);
+            assert_eq!(
+                cache.plans.len(),
+                1,
+                "another word with the same settings reuses the plan"
+            );
+
+            for index in 0..(MAX_SHAPE_PLANS * 2) {
+                let options = ShapeOptions {
+                    language: Some(format!("l{index}")),
+                    ..default.clone()
+                };
+                cache.shaped(&font, &['a' as u32], &options);
+            }
+            assert_eq!(cache.plans.len(), MAX_SHAPE_PLANS);
+            assert!(
+                cache.plans.iter().all(|(key, _)| key.language.is_some()),
+                "the oldest plan was retired before the newest ones"
+            );
+
+            let after = cache.shaped(&font, &fi, &default);
+            assert_eq!(after.glyphs, expected.glyphs);
+            assert_eq!(after.right_to_left, expected.right_to_left);
+        });
+    }
 
     #[test]
     fn a_shaped_word_is_reused_and_the_cache_is_bounded() {
