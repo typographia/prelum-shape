@@ -9,10 +9,116 @@
 //! converts them to scaled points, through `prelum_font_otf::scale_units`.
 //! That is the same conversion the metrics already make, so a glyph the
 //! shaper did not touch keeps the advance phase 1 gave it.
+//!
+//! The shaping plan and shaped words are kept on the font instance, so a
+//! repeated word (and a repeated script) does not rebuild rustybuzz's plan.
+//! `rustybuzz::Face` borrows its font bytes and cannot be stored beside them
+//! without unsafe, so the face is still constructed per uncached word; the
+//! plan and the shaped result are what the cache keeps.
+
+use std::collections::BTreeMap;
 
 use prelum_box::{Scaled, ShapedGlyph};
 use prelum_font_otf::OtfFont;
-use rustybuzz::{Direction, Face, UnicodeBuffer};
+use rustybuzz::ttf_parser::Tag;
+use rustybuzz::{Direction, Face, Feature, Language, Script, ShapePlan, UnicodeBuffer};
+
+/// How many shaped words one font keeps before it stops adding new ones.
+const MAX_SHAPED_WORDS: usize = 1_024;
+
+/// A run's writing direction.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum ShapeDirection {
+    /// Left to right.
+    LeftToRight,
+    /// Right to left.
+    RightToLeft,
+    /// Top to bottom.
+    TopToBottom,
+    /// Bottom to top.
+    BottomToTop,
+}
+
+impl From<ShapeDirection> for Direction {
+    fn from(direction: ShapeDirection) -> Direction {
+        match direction {
+            ShapeDirection::LeftToRight => Direction::LeftToRight,
+            ShapeDirection::RightToLeft => Direction::RightToLeft,
+            ShapeDirection::TopToBottom => Direction::TopToBottom,
+            ShapeDirection::BottomToTop => Direction::BottomToTop,
+        }
+    }
+}
+
+fn shape_direction(direction: Direction) -> ShapeDirection {
+    match direction {
+        Direction::RightToLeft => ShapeDirection::RightToLeft,
+        Direction::TopToBottom => ShapeDirection::TopToBottom,
+        Direction::BottomToTop => ShapeDirection::BottomToTop,
+        Direction::LeftToRight | Direction::Invalid => ShapeDirection::LeftToRight,
+    }
+}
+
+/// One OpenType feature setting for a run.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct FeatureSetting {
+    /// The four-byte OpenType feature tag, such as `liga` or `kern`.
+    pub tag: [u8; 4],
+    /// The feature value; zero disables the feature.
+    pub value: u32,
+}
+
+/// Properties applied to a run before the shaper fills in what is unset.
+///
+/// The defaults are all `None`: the script, direction and language are then
+/// guessed from the characters, as XeTeX does when no explicit script or
+/// language was requested.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShapeOptions {
+    /// An explicit writing direction.
+    pub direction: Option<ShapeDirection>,
+    /// An ISO 15924 script tag, such as `b"Arab"`.
+    pub script: Option<[u8; 4]>,
+    /// A BCP 47 language tag, such as `"tr"`.
+    pub language: Option<String>,
+    /// OpenType feature settings, applied in order.
+    pub features: Vec<FeatureSetting>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct WordSettings {
+    direction: Option<ShapeDirection>,
+    script: Option<[u8; 4]>,
+    language: Option<String>,
+    features: Vec<([u8; 4], u32)>,
+}
+
+impl WordSettings {
+    fn of(options: &ShapeOptions) -> WordSettings {
+        WordSettings {
+            direction: options.direction,
+            script: options.script,
+            language: options
+                .language
+                .as_ref()
+                .filter(|language| !language.is_empty())
+                .map(|language| language.to_ascii_lowercase()),
+            features: options
+                .features
+                .iter()
+                .map(|feature| (feature.tag, feature.value))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanKey {
+    direction: ShapeDirection,
+    script: Option<[u8; 4]>,
+    language: Option<String>,
+    features: Vec<([u8; 4], u32)>,
+}
 
 /// A shaped run: the glyphs in visual order and the direction they were laid
 /// out in.
@@ -24,6 +130,153 @@ pub struct Shaped {
     pub right_to_left: bool,
 }
 
+/// Per-font shaping state, held in the font's cache slot.
+#[derive(Default)]
+struct ShapeCache {
+    /// Plans keyed by the resolved segment properties they were built for.
+    plans: Vec<(PlanKey, ShapePlan)>,
+    /// Shaped words by size, input character run and requested settings.
+    words: BTreeMap<Scaled, BTreeMap<Vec<u32>, BTreeMap<WordSettings, Shaped>>>,
+    word_count: usize,
+    /// One reusable input buffer; `GlyphBuffer::clear` returns it with its
+    /// allocations intact.
+    buffer: Option<UnicodeBuffer>,
+    /// Whether rustybuzz accepted the font, once we have tried.
+    face_supported: Option<bool>,
+}
+
+impl ShapeCache {
+    /// Shape `chars` in `font`, answering from the cache when possible.
+    fn shaped(&mut self, font: &OtfFont, chars: &[u32], options: &ShapeOptions) -> Shaped {
+        let size = font.size_scaled();
+        let settings = WordSettings::of(options);
+        if let Some(shaped) = self
+            .words
+            .get(&size)
+            .and_then(|words| words.get(chars))
+            .and_then(|settings_map| settings_map.get(&settings))
+        {
+            return shaped.clone();
+        }
+        let shaped = self.shape_uncached(font, chars, options, &settings);
+        self.remember(size, chars, &settings, &shaped);
+        shaped
+    }
+
+    fn shape_uncached(
+        &mut self,
+        font: &OtfFont,
+        chars: &[u32],
+        options: &ShapeOptions,
+        settings: &WordSettings,
+    ) -> Shaped {
+        let face = if self.face_supported == Some(false) {
+            None
+        } else {
+            let face = Face::from_slice(font.program(), 0);
+            self.face_supported = Some(face.is_some());
+            face
+        };
+        let Some(face) = face else {
+            // The reader accepted the font but rustybuzz did not.  Fall back
+            // to the phase-1 mapping rather than lose the run.
+            return one_glyph_per_char(font, chars);
+        };
+        let units_per_em = font.font().units_per_em();
+        let size = font.size_scaled();
+
+        let mut buffer = self.buffer.take().unwrap_or_default();
+        buffer.clear();
+        for (index, &code) in chars.iter().enumerate() {
+            let character = char::from_u32(code).unwrap_or('\u{FFFD}');
+            buffer.add(character, index as u32);
+        }
+        // Explicit properties go first; `guess_segment_properties` only fills
+        // in the fields that are still unset.
+        if let Some(direction) = options.direction {
+            buffer.set_direction(direction.into());
+        }
+        if let Some(tag) = options.script {
+            if let Some(script) = Script::from_iso15924_tag(Tag::from_bytes(&tag)) {
+                buffer.set_script(script);
+            }
+        }
+        if let Some(language) = &settings.language {
+            if let Ok(language) = language.parse::<Language>() {
+                buffer.set_language(language);
+            }
+        }
+        // The script and direction are guessed from the characters, so an
+        // Arabic run comes out right to left without being asked.
+        buffer.guess_segment_properties();
+        let direction = buffer.direction();
+        let script = buffer.script();
+        let script = (script != rustybuzz::script::UNKNOWN).then_some(script);
+        let language = buffer.language();
+        let features: Vec<Feature> = settings
+            .features
+            .iter()
+            .map(|&(tag, value)| Feature::new(Tag::from_bytes(&tag), value, ..))
+            .collect();
+        let key = PlanKey {
+            direction: shape_direction(direction),
+            script: script.map(|script| script.tag().to_bytes()),
+            language: language
+                .as_ref()
+                .map(|language| language.as_str().to_owned()),
+            features: settings.features.clone(),
+        };
+        let plan = match self.plans.iter().position(|(existing, _)| *existing == key) {
+            Some(at) => at,
+            None => {
+                let plan = ShapePlan::new(&face, direction, script, language.as_ref(), &features);
+                self.plans.push((key, plan));
+                self.plans.len() - 1
+            }
+        };
+        let right_to_left = direction == Direction::RightToLeft;
+        let glyphs = rustybuzz::shape_with_plan(&face, &self.plans[plan].1, buffer);
+
+        let infos = glyphs.glyph_infos();
+        let positions = glyphs.glyph_positions();
+        let mut out = Vec::with_capacity(infos.len());
+        for (info, position) in infos.iter().zip(positions) {
+            out.push(ShapedGlyph {
+                glyph: u16::try_from(info.glyph_id).unwrap_or(0),
+                advance: scale(position.x_advance, size, units_per_em),
+                x_offset: scale(position.x_offset, size, units_per_em),
+                y_offset: scale(position.y_offset, size, units_per_em),
+                cluster: info.cluster,
+            });
+        }
+        self.buffer = Some(glyphs.clear());
+        Shaped {
+            glyphs: out,
+            right_to_left,
+        }
+    }
+
+    /// Keep one shaped word if the cache still has room.
+    fn remember(&mut self, size: Scaled, chars: &[u32], settings: &WordSettings, shaped: &Shaped) {
+        if self.word_count >= MAX_SHAPED_WORDS {
+            return;
+        }
+        let inserted = {
+            let words = self.words.entry(size).or_default();
+            let by_settings = words.entry(chars.to_vec()).or_default();
+            if by_settings.contains_key(settings) {
+                false
+            } else {
+                by_settings.insert(settings.clone(), shaped.clone());
+                true
+            }
+        };
+        if inserted {
+            self.word_count += 1;
+        }
+    }
+}
+
 /// Shape a run of Unicode scalars in `font`, at the size the font is used at.
 ///
 /// The cluster of a glyph is the index of the character it belongs to in
@@ -32,44 +285,22 @@ pub struct Shaped {
 /// `char_warning`.
 #[must_use]
 pub fn shape(font: &OtfFont, chars: &[u32]) -> Shaped {
+    shape_with(font, chars, &ShapeOptions::default())
+}
+
+/// Shape a run with explicit script, direction, language or OpenType
+/// feature settings.
+///
+/// Fields left `None` are guessed from the characters, exactly as [`shape`]
+/// does.
+#[must_use]
+pub fn shape_with(font: &OtfFont, chars: &[u32], options: &ShapeOptions) -> Shaped {
     if chars.is_empty() {
         return Shaped::default();
     }
-    let Some(face) = Face::from_slice(font.program(), 0) else {
-        // The reader accepted the font but rustybuzz did not.  Fall back to
-        // the phase-1 mapping rather than lose the run.
-        return one_glyph_per_char(font, chars);
-    };
-    let units_per_em = font.font().units_per_em();
-    let size = font.size_scaled();
-
-    let mut buffer = UnicodeBuffer::new();
-    for (index, &code) in chars.iter().enumerate() {
-        let character = char::from_u32(code).unwrap_or('\u{FFFD}');
-        buffer.add(character, index as u32);
-    }
-    // The script and direction are guessed from the characters, so an
-    // Arabic run comes out right to left without being asked.
-    buffer.guess_segment_properties();
-    let right_to_left = buffer.direction() == Direction::RightToLeft;
-    let glyphs = rustybuzz::shape(&face, &[], buffer);
-
-    let infos = glyphs.glyph_infos();
-    let positions = glyphs.glyph_positions();
-    let mut out = Vec::with_capacity(infos.len());
-    for (info, position) in infos.iter().zip(positions) {
-        out.push(ShapedGlyph {
-            glyph: u16::try_from(info.glyph_id).unwrap_or(0),
-            advance: scale(position.x_advance, size, units_per_em),
-            x_offset: scale(position.x_offset, size, units_per_em),
-            y_offset: scale(position.y_offset, size, units_per_em),
-            cluster: info.cluster,
-        });
-    }
-    Shaped {
-        glyphs: out,
-        right_to_left,
-    }
+    font.with_cache(ShapeCache::default, |cache| {
+        cache.shaped(font, chars, options)
+    })
 }
 
 /// The phase-1 mapping, for a font rustybuzz cannot read: one glyph per
@@ -96,4 +327,60 @@ fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
 /// One font unit count as scaled points.
 fn scale(units: i32, size: Scaled, units_per_em: i32) -> Scaled {
     prelum_font_otf::scale_units(units, size, units_per_em)
+}
+
+#[cfg(test)]
+mod tests {
+    use prelum_box::ShapedGlyph;
+
+    use super::{ShapeCache, Shaped, WordSettings, MAX_SHAPED_WORDS};
+
+    #[test]
+    fn a_shaped_word_is_reused_and_the_cache_is_bounded() {
+        let mut cache = ShapeCache::default();
+        let word = Shaped {
+            glyphs: vec![ShapedGlyph {
+                glyph: 7,
+                advance: 100,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 0,
+            }],
+            right_to_left: false,
+        };
+        let settings = WordSettings::default();
+        cache.remember(65_536, &[65], &settings, &word);
+        let hit = cache
+            .words
+            .get(&65_536)
+            .and_then(|words| words.get(&[65][..]))
+            .and_then(|settings_map| settings_map.get(&settings))
+            .expect("the word is cached");
+        assert_eq!(hit.glyphs, word.glyphs);
+        assert_eq!(hit.right_to_left, word.right_to_left);
+        assert_eq!(cache.word_count, 1);
+
+        cache.remember(65_536, &[65], &settings, &word);
+        assert_eq!(cache.word_count, 1, "a repeated word is not counted twice");
+
+        let other = WordSettings {
+            language: Some("en".to_owned()),
+            ..settings.clone()
+        };
+        cache.remember(65_536, &[65], &other, &word);
+        assert_eq!(cache.word_count, 2, "settings are part of the key");
+
+        for code in 1..=u32::try_from(MAX_SHAPED_WORDS).unwrap() {
+            cache.remember(65_536, &[code], &settings, &word);
+        }
+        assert_eq!(cache.word_count, MAX_SHAPED_WORDS);
+        let total: usize = cache
+            .words
+            .get(&65_536)
+            .unwrap()
+            .values()
+            .map(|settings_map| settings_map.len())
+            .sum();
+        assert_eq!(total, MAX_SHAPED_WORDS);
+    }
 }

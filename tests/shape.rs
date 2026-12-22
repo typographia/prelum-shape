@@ -104,7 +104,9 @@ fn a_gpos_mark_gets_the_anchor_offset() {
     // 'x' has no precomposed form with U+0301, so the shaper does not
     // compose the pair and the GPOS mark lookup runs.
     let x = font.glyph('x').expect("cmap has x");
-    let acute = font.glyph('\u{0301}').expect("cmap has the combining acute");
+    let acute = font
+        .glyph('\u{0301}')
+        .expect("cmap has the combining acute");
     // The mark-to-base lookup puts U+0301 on an 'x' at
     // (915, -74) font units: base anchor minus mark anchor, from GPOS.  The
     // mark's own pen has already advanced by 'x' (1003 units), so the offset
@@ -155,12 +157,10 @@ fn an_arabic_run_is_right_to_left_and_shaped() {
     );
     // The joining forms are the font's, not the scalars': the glyph ids are
     // not the cmap's answers for the characters.
-    assert!(
-        shaped
-            .glyphs
-            .iter()
-            .any(|g| Some(g.glyph) != font.glyph(char::from_u32(chars[g.cluster as usize]).unwrap()))
-    );
+    assert!(shaped
+        .glyphs
+        .iter()
+        .any(|g| Some(g.glyph) != font.glyph(char::from_u32(chars[g.cluster as usize]).unwrap())));
 
     let face = Face::from_slice(font.program(), 0).expect("rustybuzz reads it");
     let mut buffer = UnicodeBuffer::new();
@@ -187,4 +187,126 @@ fn a_word_with_no_glyphs_keeps_its_characters() {
     assert_eq!(shaped.glyphs[0].glyph, font.glyph('a').unwrap());
     assert_eq!(shaped.glyphs[1].glyph, 0);
     assert_eq!(shaped.glyphs[1].cluster, 1);
+}
+
+#[test]
+fn repeated_words_shape_the_same_way_across_clones() {
+    let Some(font) = font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let word = ['A' as u32, 'V' as u32, 'f' as u32, 'i' as u32];
+    let first = shape(&font, &word);
+    let second = shape(&font, &word);
+    assert_eq!(second.glyphs, first.glyphs);
+    assert_eq!(second.right_to_left, first.right_to_left);
+
+    let clone = font.clone();
+    let third = shape(&clone, &word);
+    assert_eq!(third.glyphs, first.glyphs);
+    assert_eq!(third.right_to_left, first.right_to_left);
+
+    assert!(shape(&font, &[]).glyphs.is_empty());
+}
+
+#[test]
+fn a_feature_setting_disables_the_fi_ligature() {
+    use prelum_shape::{shape_with, FeatureSetting, ShapeOptions};
+
+    let Some(font) = font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let f = font.glyph('f').expect("cmap has f");
+    let i = font.glyph('i').expect("cmap has i");
+    let plain = shape(&font, &['f' as u32, 'i' as u32]);
+    assert_eq!(plain.glyphs.len(), 1, "liga is on by default");
+
+    let no_liga = ShapeOptions {
+        features: vec![FeatureSetting {
+            tag: *b"liga",
+            value: 0,
+        }],
+        ..ShapeOptions::default()
+    };
+    let shaped = shape_with(&font, &['f' as u32, 'i' as u32], &no_liga);
+    assert_eq!(shaped.glyphs.len(), 2);
+    assert_eq!(shaped.glyphs[0].glyph, f);
+    assert_eq!(shaped.glyphs[1].glyph, i);
+
+    let plain_again = shape(&font, &['f' as u32, 'i' as u32]);
+    assert_eq!(
+        plain_again.glyphs, plain.glyphs,
+        "a differently shaped word must not pollute the default cache entry"
+    );
+}
+
+#[test]
+fn a_feature_setting_disables_kerning() {
+    use prelum_shape::{shape_with, FeatureSetting, ShapeOptions};
+
+    let Some(font) = font() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let a = font.glyph('A').expect("cmap has A");
+    let v = font.glyph('V').expect("cmap has V");
+    let raw_a = font.font().advance(a).expect("hmtx has A");
+    let raw_v = font.font().advance(v).expect("hmtx has V");
+
+    let no_kern = ShapeOptions {
+        features: vec![FeatureSetting {
+            tag: *b"kern",
+            value: 0,
+        }],
+        ..ShapeOptions::default()
+    };
+    let shaped = shape_with(&font, &['A' as u32, 'V' as u32], &no_kern);
+    assert_eq!(shaped.glyphs.len(), 2);
+    assert_eq!(shaped.glyphs[0].advance, units(raw_a));
+    assert_eq!(shaped.glyphs[1].advance, units(raw_v));
+}
+
+#[test]
+fn explicit_direction_and_script_override_the_guessed_properties() {
+    use prelum_shape::{shape_with, ShapeDirection, ShapeOptions};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../../refs/engines/texlive-source/texk/web2c/luatexdir/luaharfbuzz/fonts/amiri-regular.ttf",
+    );
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let font = OtfFont::parse(&bytes, DESIGN_SIZE).expect("a valid OpenType font");
+    let chars: Vec<u32> = "سلام".chars().map(u32::from).collect();
+
+    let rtl = shape(&font, &chars);
+    assert!(rtl.right_to_left);
+
+    let explicit = ShapeOptions {
+        direction: None,
+        script: Some(*b"Arab"),
+        language: Some("ar".to_owned()),
+        features: Vec::new(),
+    };
+    let shaped_rtl = shape_with(&font, &chars, &explicit);
+    assert!(shaped_rtl.right_to_left);
+    assert_eq!(shaped_rtl.glyphs.len(), rtl.glyphs.len());
+
+    let ltr = ShapeOptions {
+        direction: Some(ShapeDirection::LeftToRight),
+        ..ShapeOptions::default()
+    };
+    let shaped_ltr = shape_with(&font, &chars, &ltr);
+    assert!(!shaped_ltr.right_to_left);
+    assert_ne!(
+        shaped_ltr.glyphs, rtl.glyphs,
+        "the explicit direction shapes the run differently"
+    );
+    assert_eq!(
+        shape(&font, &chars).glyphs,
+        rtl.glyphs,
+        "the explicit LTR result stays in its own cache slot"
+    );
 }
