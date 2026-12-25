@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use prelum_box::{Scaled, ShapedGlyph};
+use prelum_box::{Dimensions, Scaled, ShapedGlyph};
 use prelum_font_otf::OtfFont;
 use rustybuzz::ttf_parser::{opentype_layout::LayoutTable, Tag};
 use rustybuzz::{Direction, Face, Feature, Language, Script, ShapePlan, UnicodeBuffer};
@@ -131,6 +131,9 @@ pub struct Shaped {
     pub glyphs: Vec<ShapedGlyph>,
     /// Whether the run was set right to left.
     pub right_to_left: bool,
+    /// The word's dimensions, as XeTeX's `measure_native_node` computes
+    /// them (XeTeX_ext.c:2030-2190).
+    pub dims: Dimensions,
 }
 
 /// Per-font shaping state, held in the font's cache slot.
@@ -186,7 +189,6 @@ impl ShapeCache {
             return one_glyph_per_char(font, chars);
         };
         let units_per_em = font.font().units_per_em();
-        let size = font.size_scaled();
 
         let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.clear();
@@ -245,20 +247,60 @@ impl ShapeCache {
 
         let infos = glyphs.glyph_infos();
         let positions = glyphs.glyph_positions();
+        let point_size = font.point_size();
         let mut out = Vec::with_capacity(infos.len());
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut y_min = 65_536.0f32;
+        let mut y_max = -65_536.0f32;
         for (info, position) in infos.iter().zip(positions) {
+            let gid = u16::try_from(info.glyph_id).unwrap_or(0);
             out.push(ShapedGlyph {
-                glyph: u16::try_from(info.glyph_id).unwrap_or(0),
-                advance: scale(position.x_advance, size, units_per_em),
-                x_offset: scale(position.x_offset, size, units_per_em),
-                y_offset: scale(position.y_offset, size, units_per_em),
+                glyph: gid,
+                advance: scale_units_float(position.x_advance, point_size, units_per_em),
+                x_offset: scale_units_float(position.x_offset, point_size, units_per_em),
+                y_offset: scale_units_float(position.y_offset, point_size, units_per_em),
                 cluster: info.cluster,
             });
+            // `measure_native_node` reads glyph boxes through the quantized
+            // locations (`D2Fix`, then `Fix2D`); positions accumulate in
+            // `float` font units (XeTeX_ext.c:2120-2185).
+            let position_y = -units_to_points_f32(
+                y + position.y_offset as f32,
+                point_size,
+                units_per_em,
+            );
+            let loc_y_fixed = d2fix_f32(position_y);
+            let y_loc = -(f64::from(loc_y_fixed) / 65_536.0) as f32;
+            if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(gid) {
+                let ht = units_to_points_f32(glyph_y_max as f32, point_size, units_per_em);
+                let dp =
+                    -units_to_points_f32(glyph_y_min as f32, point_size, units_per_em);
+                if y_loc + ht > y_max {
+                    y_max = y_loc + ht;
+                }
+                if y_loc - dp < y_min {
+                    y_min = y_loc - dp;
+                }
+            } else {
+                if y_loc > y_max {
+                    y_max = y_loc;
+                }
+                if y_loc < y_min {
+                    y_min = y_loc;
+                }
+            }
+            x += position.x_advance as f32;
+            y += position.y_advance as f32;
         }
+        let width = d2fix_f32(units_to_points_f32(x, point_size, units_per_em));
+        let height = d2fix_f32(y_max);
+        let depth = -d2fix_f32(y_min);
         self.buffer = Some(glyphs.clear());
         Shaped {
             glyphs: out,
             right_to_left,
+            dims: Dimensions::new(width, height, depth),
         }
     }
 
@@ -419,27 +461,60 @@ pub fn feature_tags(font: &OtfFont, script: [u8; 4], language: Option<[u8; 4]>) 
 /// The phase-1 mapping, for a font rustybuzz cannot read: one glyph per
 /// character, its advance from `hmtx`, no offsets.
 fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
+    let point_size = font.point_size();
+    let upem = font.font().units_per_em();
     let mut out = Vec::with_capacity(chars.len());
+    let mut x = 0.0f32;
+    let mut y_min = 65_536.0f32;
+    let mut y_max = -65_536.0f32;
     for (index, &code) in chars.iter().enumerate() {
         let character = char::from_u32(code).unwrap_or('\u{FFFD}');
         let glyph = font.glyph(character).unwrap_or(0);
+        let advance = font.font().advance(glyph).unwrap_or(0);
         out.push(ShapedGlyph {
             glyph,
-            advance: font.advance(glyph).unwrap_or(0),
+            advance: scale_units_float(advance, point_size, upem),
             x_offset: 0,
             y_offset: 0,
             cluster: index as u32,
         });
+        if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(glyph) {
+            let ht = units_to_points_f32(glyph_y_max as f32, point_size, upem);
+            let dp = -units_to_points_f32(glyph_y_min as f32, point_size, upem);
+            if ht > y_max {
+                y_max = ht;
+            }
+            if -dp < y_min {
+                y_min = -dp;
+            }
+        }
+        x += advance as f32;
     }
     Shaped {
         glyphs: out,
         right_to_left: false,
+        dims: Dimensions::new(
+            d2fix_f32(units_to_points_f32(x, point_size, upem)),
+            d2fix_f32(y_max),
+            -d2fix_f32(y_min),
+        ),
     }
 }
 
-/// One font unit count as scaled points.
-fn scale(units: i32, size: Scaled, units_per_em: i32) -> Scaled {
-    prelum_font_otf::scale_units(units, size, units_per_em)
+/// XeTeX's `unitsToPoints` as a `float` (XeTeXFontInst.h:118).
+fn units_to_points_f32(units: f32, point_size: f32, units_per_em: i32) -> f32 {
+    (units * point_size) / (units_per_em as f32)
+}
+
+/// XeTeX's `D2Fix` (XeTeX_ext.c:2318): `(int)(d * 65536.0 + 0.5)`, truncating
+/// toward zero.
+fn d2fix_f32(value: f32) -> Scaled {
+    (f64::from(value) * 65_536.0 + 0.5) as Scaled
+}
+
+/// One font unit count as scaled points through XeTeX's float conversion.
+fn scale_units_float(units: i32, point_size: f32, units_per_em: i32) -> Scaled {
+    d2fix_f32(units_to_points_f32(units as f32, point_size, units_per_em))
 }
 
 #[cfg(test)]
@@ -508,6 +583,7 @@ mod tests {
                 cluster: 0,
             }],
             right_to_left: false,
+            dims: Dimensions::default(),
         };
         let settings = WordSettings::default();
         cache.remember(65_536, &[65], &settings, &word);
