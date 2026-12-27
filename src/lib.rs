@@ -519,7 +519,7 @@ fn scale_units_float(units: i32, point_size: f32, units_per_em: i32) -> Scaled {
 
 #[cfg(test)]
 mod tests {
-    use prelum_box::ShapedGlyph;
+    use prelum_box::{Dimensions, ShapedGlyph};
     use prelum_font::DESIGN_SIZE;
     use prelum_font_otf::OtfFont;
 
