@@ -5,10 +5,10 @@
 //! hyphenation and `\\showbox`, and the glyph array is what the writers draw.
 //!
 //! rustybuzz is a port of HarfBuzz's shaping algorithms; it reports advances
-//! and offsets in the font's units, and this crate is the one place that
-//! converts them to scaled points, through `prelum_font_otf::scale_units`.
-//! That is the same conversion the metrics already make, so a glyph the
-//! shaper did not touch keeps the advance phase 1 gave it.
+//! and offsets in the font's units, and this crate converts them to scaled
+//! points through `OtfFont`'s XeTeX `unitsToPoints`/`D2Fix` conversion.  That
+//! is the same conversion the metrics already make, so a glyph the shaper did
+//! not touch keeps the advance phase 1 gave it.
 //!
 //! The shaping plan and shaped words are kept on the font instance, so a
 //! repeated word (and a repeated script) does not rebuild rustybuzz's plan.
@@ -188,8 +188,6 @@ impl ShapeCache {
             // to the phase-1 mapping rather than lose the run.
             return one_glyph_per_char(font, chars);
         };
-        let units_per_em = font.font().units_per_em();
-
         let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.clear();
         for (index, &code) in chars.iter().enumerate() {
@@ -247,35 +245,40 @@ impl ShapeCache {
 
         let infos = glyphs.glyph_infos();
         let positions = glyphs.glyph_positions();
-        let point_size = font.point_size();
         let mut out = Vec::with_capacity(infos.len());
         let mut x = 0.0f32;
         let mut y = 0.0f32;
+        let mut pen_scaled: Scaled = 0;
         let mut y_min = 65_536.0f32;
         let mut y_max = -65_536.0f32;
         for (info, position) in infos.iter().zip(positions) {
             let gid = u16::try_from(info.glyph_id).unwrap_or(0);
+            let advance = font.fix_units(position.x_advance as f32);
+            // XeTeX computes each glyph's absolute location from the running
+            // pen in font units and then `D2Fix`es it (XeTeXLayoutInterface.cpp
+            // getGlyphPositions, XeTeX_ext.c measure_native_node).  Deriving
+            // the offset after that quantization keeps writer pen + offset
+            // equal to the native location; quantizing the offset alone would
+            // drift because D2Fix truncates toward zero.
+            let loc_x = font.fix_units(x + position.x_offset as f32);
+            let loc_y = OtfFont::d2fix(-f64::from(
+                font.units_to_points(y + position.y_offset as f32),
+            ));
             out.push(ShapedGlyph {
                 glyph: gid,
-                advance: scale_units_float(position.x_advance, point_size, units_per_em),
-                x_offset: scale_units_float(position.x_offset, point_size, units_per_em),
-                y_offset: scale_units_float(position.y_offset, point_size, units_per_em),
+                advance,
+                x_offset: loc_x.saturating_sub(pen_scaled),
+                y_offset: loc_y.saturating_neg(),
                 cluster: info.cluster,
             });
+            pen_scaled = pen_scaled.saturating_add(advance);
             // `measure_native_node` reads glyph boxes through the quantized
             // locations (`D2Fix`, then `Fix2D`); positions accumulate in
             // `float` font units (XeTeX_ext.c:2120-2185).
-            let position_y = -units_to_points_f32(
-                y + position.y_offset as f32,
-                point_size,
-                units_per_em,
-            );
-            let loc_y_fixed = d2fix_f32(position_y);
-            let y_loc = -(f64::from(loc_y_fixed) / 65_536.0) as f32;
+            let y_loc = -(f64::from(loc_y) / 65_536.0) as f32;
             if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(gid) {
-                let ht = units_to_points_f32(glyph_y_max as f32, point_size, units_per_em);
-                let dp =
-                    -units_to_points_f32(glyph_y_min as f32, point_size, units_per_em);
+                let ht = font.units_to_points(glyph_y_max as f32);
+                let dp = -font.units_to_points(glyph_y_min as f32);
                 if y_loc + ht > y_max {
                     y_max = y_loc + ht;
                 }
@@ -293,9 +296,9 @@ impl ShapeCache {
             x += position.x_advance as f32;
             y += position.y_advance as f32;
         }
-        let width = d2fix_f32(units_to_points_f32(x, point_size, units_per_em));
-        let height = d2fix_f32(y_max);
-        let depth = -d2fix_f32(y_min);
+        let width = font.fix_units(x);
+        let height = OtfFont::d2fix(f64::from(y_max));
+        let depth = -OtfFont::d2fix(f64::from(y_min));
         self.buffer = Some(glyphs.clear());
         Shaped {
             glyphs: out,
@@ -461,8 +464,6 @@ pub fn feature_tags(font: &OtfFont, script: [u8; 4], language: Option<[u8; 4]>) 
 /// The phase-1 mapping, for a font rustybuzz cannot read: one glyph per
 /// character, its advance from `hmtx`, no offsets.
 fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
-    let point_size = font.point_size();
-    let upem = font.font().units_per_em();
     let mut out = Vec::with_capacity(chars.len());
     let mut x = 0.0f32;
     let mut y_min = 65_536.0f32;
@@ -470,17 +471,17 @@ fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
     for (index, &code) in chars.iter().enumerate() {
         let character = char::from_u32(code).unwrap_or('\u{FFFD}');
         let glyph = font.glyph(character).unwrap_or(0);
-        let advance = font.font().advance(glyph).unwrap_or(0);
+        let advance_units = font.font().advance(glyph).unwrap_or(0);
         out.push(ShapedGlyph {
             glyph,
-            advance: scale_units_float(advance, point_size, upem),
+            advance: font.fix_units(advance_units as f32),
             x_offset: 0,
             y_offset: 0,
             cluster: index as u32,
         });
         if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(glyph) {
-            let ht = units_to_points_f32(glyph_y_max as f32, point_size, upem);
-            let dp = -units_to_points_f32(glyph_y_min as f32, point_size, upem);
+            let ht = font.units_to_points(glyph_y_max as f32);
+            let dp = -font.units_to_points(glyph_y_min as f32);
             if ht > y_max {
                 y_max = ht;
             }
@@ -488,33 +489,17 @@ fn one_glyph_per_char(font: &OtfFont, chars: &[u32]) -> Shaped {
                 y_min = -dp;
             }
         }
-        x += advance as f32;
+        x += advance_units as f32;
     }
     Shaped {
         glyphs: out,
         right_to_left: false,
         dims: Dimensions::new(
-            d2fix_f32(units_to_points_f32(x, point_size, upem)),
-            d2fix_f32(y_max),
-            -d2fix_f32(y_min),
+            font.fix_units(x),
+            OtfFont::d2fix(f64::from(y_max)),
+            -OtfFont::d2fix(f64::from(y_min)),
         ),
     }
-}
-
-/// XeTeX's `unitsToPoints` as a `float` (XeTeXFontInst.h:118).
-fn units_to_points_f32(units: f32, point_size: f32, units_per_em: i32) -> f32 {
-    (units * point_size) / (units_per_em as f32)
-}
-
-/// XeTeX's `D2Fix` (XeTeX_ext.c:2318): `(int)(d * 65536.0 + 0.5)`, truncating
-/// toward zero.
-fn d2fix_f32(value: f32) -> Scaled {
-    (f64::from(value) * 65_536.0 + 0.5) as Scaled
-}
-
-/// One font unit count as scaled points through XeTeX's float conversion.
-fn scale_units_float(units: i32, point_size: f32, units_per_em: i32) -> Scaled {
-    d2fix_f32(units_to_points_f32(units as f32, point_size, units_per_em))
 }
 
 #[cfg(test)]

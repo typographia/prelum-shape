@@ -133,6 +133,12 @@ fn a_gpos_mark_gets_the_anchor_offset() {
     assert_eq!(shaped.glyphs[1].advance, 0, "a mark takes no advance");
     assert_eq!(shaped.glyphs[1].x_offset, units(expected_x));
     assert_eq!(shaped.glyphs[1].y_offset, units(expected_y));
+    // The offset is relative to the quantized pen: adding the base advance
+    // gives XeTeX's absolute mark location, D2Fix(915 units at 10pt).
+    assert_eq!(
+        shaped.glyphs[0].advance + shaped.glyphs[1].x_offset,
+        units(advance_x + expected_x)
+    );
 
     let face = Face::from_slice(font.program(), 0).expect("rustybuzz reads it");
     let mut buffer = UnicodeBuffer::new();
