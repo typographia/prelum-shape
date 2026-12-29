@@ -251,6 +251,9 @@ impl ShapeCache {
         let mut pen_scaled: Scaled = 0;
         let mut y_min = 65_536.0f32;
         let mut y_max = -65_536.0f32;
+        let lua_scaling = font.is_lua_scaling();
+        let mut lua_top: Option<Scaled> = None;
+        let mut lua_bottom: Option<Scaled> = None;
         for (info, position) in infos.iter().zip(positions) {
             let gid = u16::try_from(info.glyph_id).unwrap_or(0);
             let advance = font.fix_units(position.x_advance as f32);
@@ -261,9 +264,13 @@ impl ShapeCache {
             // equal to the native location; quantizing the offset alone would
             // drift because D2Fix truncates toward zero.
             let loc_x = font.fix_units(x + position.x_offset as f32);
-            let loc_y = OtfFont::d2fix(-f64::from(
-                font.units_to_points(y + position.y_offset as f32),
-            ));
+            let loc_y = if lua_scaling {
+                font.units_to_scaled(-(y + position.y_offset as f32))
+            } else {
+                OtfFont::d2fix(-f64::from(
+                    font.units_to_points(y + position.y_offset as f32),
+                ))
+            };
             out.push(ShapedGlyph {
                 glyph: gid,
                 advance,
@@ -272,33 +279,57 @@ impl ShapeCache {
                 cluster: info.cluster,
             });
             pen_scaled = pen_scaled.saturating_add(advance);
-            // `measure_native_node` reads glyph boxes through the quantized
-            // locations (`D2Fix`, then `Fix2D`); positions accumulate in
-            // `float` font units (XeTeX_ext.c:2120-2185).
-            let y_loc = -(f64::from(loc_y) / 65_536.0) as f32;
-            if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(gid) {
-                let ht = font.units_to_points(glyph_y_max as f32);
-                let dp = -font.units_to_points(glyph_y_min as f32);
-                if y_loc + ht > y_max {
-                    y_max = y_loc + ht;
-                }
-                if y_loc - dp < y_min {
-                    y_min = y_loc - dp;
-                }
+            if lua_scaling {
+                let y_scaled = loc_y.saturating_neg();
+                let (ht, dp) = match font.font().bounds(gid) {
+                    Some((_, glyph_y_min, _, glyph_y_max)) => (
+                        font.scale_units(glyph_y_max),
+                        -font.scale_units(glyph_y_min),
+                    ),
+                    None => (0, 0),
+                };
+                let top = y_scaled + ht;
+                let bottom = y_scaled - dp;
+                lua_top = Some(lua_top.map_or(top, |old| old.max(top)));
+                lua_bottom = Some(lua_bottom.map_or(bottom, |old| old.min(bottom)));
             } else {
-                if y_loc > y_max {
-                    y_max = y_loc;
-                }
-                if y_loc < y_min {
-                    y_min = y_loc;
+                // `measure_native_node` reads glyph boxes through the quantized
+                // locations (`D2Fix`, then `Fix2D`); positions accumulate in
+                // `float` font units (XeTeX_ext.c:2120-2185).
+                let y_loc = -(f64::from(loc_y) / 65_536.0) as f32;
+                if let Some((_, glyph_y_min, _, glyph_y_max)) = font.font().bounds(gid) {
+                    let ht = font.units_to_points(glyph_y_max as f32);
+                    let dp = -font.units_to_points(glyph_y_min as f32);
+                    if y_loc + ht > y_max {
+                        y_max = y_loc + ht;
+                    }
+                    if y_loc - dp < y_min {
+                        y_min = y_loc - dp;
+                    }
+                } else {
+                    if y_loc > y_max {
+                        y_max = y_loc;
+                    }
+                    if y_loc < y_min {
+                        y_min = y_loc;
+                    }
                 }
             }
             x += position.x_advance as f32;
             y += position.y_advance as f32;
         }
         let width = font.fix_units(x);
-        let height = OtfFont::d2fix(f64::from(y_max));
-        let depth = -OtfFont::d2fix(f64::from(y_min));
+        let (height, depth) = if lua_scaling {
+            (
+                lua_top.unwrap_or(0),
+                -lua_bottom.unwrap_or(0),
+            )
+        } else {
+            (
+                OtfFont::d2fix(f64::from(y_max)),
+                -OtfFont::d2fix(f64::from(y_min)),
+            )
+        };
         self.buffer = Some(glyphs.clear());
         Shaped {
             glyphs: out,
